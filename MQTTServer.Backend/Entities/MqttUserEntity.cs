@@ -12,6 +12,7 @@ namespace MQTTServer.Backend.Entities
         public long Id { get; set; }
         public string UserName { get; set; }
         public string Password { get; set; }
+        public bool IsSystem { get; set; }
         public long? TenantId { get; set; }
         public Dictionary<string, string> CustomProperties { get; set; }
         public List<PublishTopicEntity> PublishTopics { get; set; }
