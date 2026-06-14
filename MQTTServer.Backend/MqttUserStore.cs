@@ -1,4 +1,4 @@
-﻿using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using MQTTServer.Backend.Entities;
 using System;
@@ -27,15 +27,19 @@ namespace MQTTServer.Backend
 
         public bool CanAuthenticate(MqttUserEntity mqttUser, string password)
         {
-            return mqttUser.Password == _hash(password);
+            if (mqttUser == null)
+            {
+                return false;
+            }
+            return _verifyPassword(password, mqttUser.Password);
         }
 
         public async Task<bool> CanAuthenticateAsync(string username, string password)
         {
-            var hash = _hash(password);
             return await UseDbContextAsync(async dbContext =>
             {
-                return await dbContext.MqttUsers.AnyAsync(x => x.UserName == username && x.Password == hash);
+                var user = await dbContext.MqttUsers.FirstOrDefaultAsync(x => x.UserName == username);
+                return _verifyPassword(password, user?.Password);
             });
         }
 
@@ -43,10 +47,9 @@ namespace MQTTServer.Backend
         {
             return await UseDbContextAsync(async dbContext =>
             {
-                var user = await _dbContext.MqttUsers.FirstOrDefaultAsync(x => x.UserName == username);
+                var user = await dbContext.MqttUsers.FirstOrDefaultAsync(x => x.UserName == username);
                 return _loadTopics(dbContext, user);
             });
-
         }
 
         public MqttUserEntity FindById(long? userId)
@@ -65,9 +68,11 @@ namespace MQTTServer.Backend
                 UserName = username,
                 PublishTopics = publishTopics?.Select(x => new PublishTopicEntity() { Topic = x }).ToList(),
                 SubscribeTopics = subscribeTopics?.Select(x => new SubscribeTopicEntity() { Topic = x }).ToList(),
-                Password = _hash(password),
+                Password = _hashPassword(password),
                 TenantId = tenantId,
-                CustomProperties = customProperties.ToDictionary(x => x.Key, x => x.Value)
+                CustomProperties = customProperties != null
+                    ? customProperties.ToDictionary(x => x.Key, x => x.Value)
+                    : null
             };
 
             _dbContext.Add(user);
@@ -79,11 +84,11 @@ namespace MQTTServer.Backend
         {
             await UseDbContextAsync(async dbContext =>
            {
-               var user = _dbContext.MqttUsers.Find(id);
+               var user = await dbContext.MqttUsers.FindAsync(new object[] { id }, cancellationToken);
                if (user != null)
                {
-                   _dbContext.Remove(user);
-                   await _dbContext.SaveChangesAsync(cancellationToken);
+                   dbContext.Remove(user);
+                   await dbContext.SaveChangesAsync(cancellationToken);
                }
            });
         }
@@ -94,18 +99,27 @@ namespace MQTTServer.Backend
 
         protected void UseDbContext(Action<MqttDbContext> action)
         {
-            using (var dbContext = _dbContext)
+            if (_options != null && _options.UseDbContextFactory)
             {
-                action(dbContext);
+                using (var dbContext = _dbContextFactory.CreateDbContext())
+                {
+                    action(dbContext);
+                }
+                return;
             }
+            action(_dbContext);
         }
 
         protected TResult UseDbContext<TResult>(Func<MqttDbContext, TResult> func)
         {
-            using (var dbContext = _dbContext)
+            if (_options != null && _options.UseDbContextFactory)
             {
-                return func(dbContext);
+                using (var dbContext = _dbContextFactory.CreateDbContext())
+                {
+                    return func(dbContext);
+                }
             }
+            return func(_dbContext);
         }
 
         protected async Task UseDbContextAsync(Func<MqttDbContext, Task> func)
@@ -116,6 +130,7 @@ namespace MQTTServer.Backend
                 {
                     await func(dbContext);
                 }
+                return;
             }
             await func(_dbContext);
         }
@@ -149,13 +164,66 @@ namespace MQTTServer.Backend
             return user;
         }
 
-        private string _hash(string s)
+        #endregion
+
+        #region Password hashing (PBKDF2)
+
+        private const int _saltSize = 16;
+        private const int _keySize = 32;
+        private const int _iterations = 210_000;
+        private const string _hashPrefix = "pbkdf2";
+
+        private static string _hashPassword(string password)
         {
-            var plainTextBytes = Encoding.UTF8.GetBytes(s);
-            var hasher = SHA1.Create();
-            var hashBytes = hasher.ComputeHash(plainTextBytes);
-            var hashValue = BitConverter.ToString(hashBytes);
-            return hashValue.Replace("-", "").ToLower();
+            var salt = RandomNumberGenerator.GetBytes(_saltSize);
+            var hash = Rfc2898DeriveBytes.Pbkdf2(
+                Encoding.UTF8.GetBytes(password ?? string.Empty),
+                salt,
+                _iterations,
+                HashAlgorithmName.SHA256,
+                _keySize);
+
+            return $"{_hashPrefix}${_iterations}${Convert.ToBase64String(salt)}${Convert.ToBase64String(hash)}";
+        }
+
+        private static bool _verifyPassword(string password, string stored)
+        {
+            if (string.IsNullOrEmpty(stored))
+            {
+                return false;
+            }
+
+            var parts = stored.Split('$');
+            if (parts.Length != 4 || parts[0] != _hashPrefix)
+            {
+                return false;
+            }
+
+            if (!int.TryParse(parts[1], out var iterations) || iterations <= 0)
+            {
+                return false;
+            }
+
+            byte[] salt;
+            byte[] expected;
+            try
+            {
+                salt = Convert.FromBase64String(parts[2]);
+                expected = Convert.FromBase64String(parts[3]);
+            }
+            catch (FormatException)
+            {
+                return false;
+            }
+
+            var actual = Rfc2898DeriveBytes.Pbkdf2(
+                Encoding.UTF8.GetBytes(password ?? string.Empty),
+                salt,
+                iterations,
+                HashAlgorithmName.SHA256,
+                expected.Length);
+
+            return CryptographicOperations.FixedTimeEquals(actual, expected);
         }
 
         #endregion

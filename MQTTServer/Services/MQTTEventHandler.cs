@@ -1,4 +1,5 @@
-﻿using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using MQTTnet.Protocol;
 using MQTTnet.Server;
 using MQTTServer.Backend;
@@ -14,9 +15,12 @@ namespace MQTTServer.Services
 {
     public class MqttEventHandler
     {
+        private const int _maxPayloadBytes = 8 * 1024 * 1024;
+
         private readonly IPubSubService _pubSub;
         private readonly IQueueClient _queue;
         private readonly IMqttUserStore _userStore;
+        private readonly ILogger<MqttEventHandler> _logger;
         private readonly bool _publishRedisPubSub;
         private readonly bool _publishRedisQueue;
         private readonly string[] _pubSubTopics;
@@ -26,13 +30,14 @@ namespace MQTTServer.Services
         {
             _pubSub = serviceProvider.GetService<IPubSubService>();
             _userStore = serviceProvider.GetRequiredService<IMqttUserStore>();
+            _logger = serviceProvider.GetRequiredService<ILogger<MqttEventHandler>>();
             //_userProvider = serviceProvider.GetRequiredService<UserProvider>();
             bool.TryParse(Environment.GetEnvironmentVariable("USE_REDIS_QUEUE"), out var useRedisQueue);
             bool.TryParse(Environment.GetEnvironmentVariable("PUBLISH_REDIS_PUBSUB"), out var publishRedisPubSub);
             bool.TryParse(Environment.GetEnvironmentVariable("PUBLISH_REDIS_QUEUE"), out var publishRedisQueue);
             if (useRedisQueue)
             {
-                _queue = serviceProvider.GetRequiredService<IQueueClient>();
+                _queue = serviceProvider.GetService<IQueueClient>();
             }
 
             _publishRedisPubSub = publishRedisPubSub;
@@ -40,13 +45,31 @@ namespace MQTTServer.Services
 
             if (publishRedisPubSub)
             {
-                _pubSubTopics = Environment.GetEnvironmentVariable("PROCESS_PUBSUB_TOPICS").Split(" ");
+                _pubSubTopics = _parseTopics(Environment.GetEnvironmentVariable("PROCESS_PUBSUB_TOPICS"));
             }
 
             if (publishRedisQueue)
             {
-                _queueTopics = Environment.GetEnvironmentVariable("PROCESS_QUEUE_TOPICS").Split(" ");
+                _queueTopics = _parseTopics(Environment.GetEnvironmentVariable("PROCESS_QUEUE_TOPICS"));
             }
+        }
+
+        private static string[] _parseTopics(string value)
+        {
+            if (string.IsNullOrWhiteSpace(value))
+            {
+                return Array.Empty<string>();
+            }
+            return value.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        }
+
+        private static bool _matchesTopicFilter(string[] topics, string topic)
+        {
+            if (topics == null || !topics.Any())
+            {
+                return true;
+            }
+            return topics.Contains(topic) || topics.Any(x => TopicChecker.Regex(x, topic));
         }
 
         #region MqttEventHandler
@@ -67,7 +90,7 @@ namespace MQTTServer.Services
             }
         }
 
-        public async Task OnClientDisonnectedAsync(ClientDisconnectedEventArgs eventArgs)
+        public async Task OnClientDisconnectedAsync(ClientDisconnectedEventArgs eventArgs)
         {
             if (_pubSub != null)
             {
@@ -83,25 +106,24 @@ namespace MQTTServer.Services
             }
         }
 
-        public async Task OnClientAcknowledgedPublishPacketAsync(ClientAcknowledgedPublishPacketEventArgs eventArgs)
+        public Task OnClientAcknowledgedPublishPacketAsync(ClientAcknowledgedPublishPacketEventArgs eventArgs)
         {
-            //var qos1AcknowledgePacket = eventArgs.AcknowledgePacket as MqttPubAckPacket;
-
-            //var qos2AcknowledgePacket = eventArgs.AcknowledgePacket as MqttPubCompPacket;
+            return Task.CompletedTask;
         }
 
         public async Task OnInterceptingPublishAsync(InterceptingPublishEventArgs eventArgs)
         {
             var func = async (InterceptingPublishEventArgs e) =>
             {
-                // hier noch ein filter rein machen welche topics gequeued werden
-
-                if ((_pubSub != null && e.ApplicationMessage.PayloadSegment.Count <= 8388608 && _publishRedisPubSub)
-                && ((_pubSubTopics == null || !_pubSubTopics.Any())
-                    || (_pubSubTopics != null && _pubSubTopics.Any() && _pubSubTopics.Contains(e.ApplicationMessage.Topic))
-                    || (_pubSubTopics != null && _pubSubTopics.Any() && _pubSubTopics.Any(x => TopicChecker.Regex(x, e.ApplicationMessage.Topic)))))
+                if (e.ApplicationMessage.PayloadSegment.Count > _maxPayloadBytes)
                 {
-                    await _pubSub?.PublishAsync("mqtt/publish", new
+                    return;
+                }
+
+                if (_pubSub != null && _publishRedisPubSub
+                    && _matchesTopicFilter(_pubSubTopics, e.ApplicationMessage.Topic))
+                {
+                    await _pubSub.PublishAsync("mqtt/publish", new
                     {
                         e.ClientId,
                         e.ApplicationMessage.Topic,
@@ -111,10 +133,8 @@ namespace MQTTServer.Services
                     });
                 }
 
-                if ((_queue != null && _publishRedisQueue)
-                && ((_queueTopics == null || !_queueTopics.Any())
-                    || (_queueTopics != null && _queueTopics.Any() && _queueTopics.Contains(e.ApplicationMessage.Topic))
-                    || (_queueTopics != null && _queueTopics.Any() && _queueTopics.Any(x => TopicChecker.Regex(x, e.ApplicationMessage.Topic)))))
+                if (_queue != null && _publishRedisQueue
+                    && _matchesTopicFilter(_queueTopics, e.ApplicationMessage.Topic))
                 {
                     await _queue.PushAsync("mqtt/queue", new
                     {
@@ -128,14 +148,7 @@ namespace MQTTServer.Services
             };
 
             var user = SessionUser.FromSession(eventArgs.SessionItems);
-            if (user.PublishTopics.Contains(eventArgs.ApplicationMessage.Topic) || user.IsSystem)
-            {
-                eventArgs.ProcessPublish = true;
-                await func(eventArgs);
-                return;
-            }
-
-            if (user.PublishTopics.Any(x => TopicChecker.Regex(x, eventArgs.ApplicationMessage.Topic)))
+            if (user.CanPublish(eventArgs.ApplicationMessage.Topic))
             {
                 eventArgs.ProcessPublish = true;
                 await func(eventArgs);
@@ -145,23 +158,26 @@ namespace MQTTServer.Services
             eventArgs.ProcessPublish = false;
         }
 
-        public async Task OnLoadingRetainedMessageAsync(LoadingRetainedMessagesEventArgs eventArgs)
+        public Task OnLoadingRetainedMessageAsync(LoadingRetainedMessagesEventArgs eventArgs)
         {
+            return Task.CompletedTask;
         }
 
-        public async Task OnRetainedMessageChangedAsync(RetainedMessageChangedEventArgs eventArgs)
+        public Task OnRetainedMessageChangedAsync(RetainedMessageChangedEventArgs eventArgs)
         {
+            return Task.CompletedTask;
         }
 
-        public async Task OnRetainedMessagesClearedAsync(EventArgs eventArgs)
+        public Task OnRetainedMessagesClearedAsync(EventArgs eventArgs)
         {
+            return Task.CompletedTask;
         }
 
         public async Task OnClientSubscribedTopicAsync(ClientSubscribedTopicEventArgs eventArgs)
         {
             if (_pubSub != null)
             {
-                await _pubSub?.PublishAsync("mqtt/subscribed", new
+                await _pubSub.PublishAsync("mqtt/subscribed", new
                 {
                     eventArgs.ClientId,
                     eventArgs.TopicFilter.Topic,
@@ -176,32 +192,19 @@ namespace MQTTServer.Services
         {
             if (_pubSub != null)
             {
-                await _pubSub?.PublishAsync("mqtt/unsubscribed", new
+                await _pubSub.PublishAsync("mqtt/unsubscribed", new
                 {
                     eventArgs.ClientId,
                     eventArgs.TopicFilter,
                     eventArgs.SessionItems
                 });
-
             }
         }
 
         public Task OnInterceptingSubscriptionAsync(InterceptingSubscriptionEventArgs eventArgs)
         {
             var user = SessionUser.FromSession(eventArgs.SessionItems);
-            if (user.SubscribeTopics.Select(x => x).Contains(eventArgs.TopicFilter.Topic))
-            {
-                eventArgs.ProcessSubscription = true;
-                return Task.CompletedTask;
-            }
-
-            if (user.SubscribeTopics.Any(x => TopicChecker.Regex(x, eventArgs.TopicFilter.Topic)))
-            {
-                eventArgs.ProcessSubscription = true;
-                return Task.CompletedTask;
-            }
-
-            eventArgs.ProcessSubscription = false;
+            eventArgs.ProcessSubscription = user.CanSubscribe(eventArgs.TopicFilter.Topic);
             return Task.CompletedTask;
         }
 
@@ -218,13 +221,12 @@ namespace MQTTServer.Services
             {
                 if (_pubSub != null)
                 {
-                    await _pubSub?.PublishAsync("mqtt/invaliduser", new
+                    await _pubSub.PublishAsync("mqtt/invaliduser", new
                     {
                         eventArgs.ClientId,
                         eventArgs.UserName,
                         eventArgs.SessionItems
                     });
-
                 }
                 eventArgs.ReasonCode = MqttConnectReasonCode.BadUserNameOrPassword;
                 return;
@@ -233,12 +235,15 @@ namespace MQTTServer.Services
             var authenticted = _userStore.CanAuthenticate(user, eventArgs.Password);
             if (!authenticted)
             {
-                await _pubSub?.PublishAsync("mqtt/invalidpassword", new
+                if (_pubSub != null)
                 {
-                    eventArgs.ClientId,
-                    eventArgs.UserName,
-                    eventArgs.SessionItems
-                });
+                    await _pubSub.PublishAsync("mqtt/invalidpassword", new
+                    {
+                        eventArgs.ClientId,
+                        eventArgs.UserName,
+                        eventArgs.SessionItems
+                    });
+                }
                 eventArgs.ReasonCode = MqttConnectReasonCode.BadUserNameOrPassword;
                 return;
             }
@@ -256,6 +261,7 @@ namespace MQTTServer.Services
 
             eventArgs.SessionItems.Add("user_id", user.Id);
             eventArgs.SessionItems.Add("username", user.UserName);
+            eventArgs.SessionItems.Add("is_system", user.IsSystem);
             if (user.TenantId.HasValue)
             {
                 eventArgs.SessionItems.Add("tenant_id", user.TenantId.Value);
@@ -263,7 +269,8 @@ namespace MQTTServer.Services
             eventArgs.SessionItems.Add("subscribe_topics", user.SubscribeTopics.Select(x => x.Topic).ToArray());
             eventArgs.SessionItems.Add("publish_topics", user.PublishTopics.Select(x => x.Topic).ToArray());
 
-            Console.WriteLine($"Client '{eventArgs.ClientId}' wants to connect. Accepting!");
+            eventArgs.ReasonCode = MqttConnectReasonCode.Success;
+            _logger.LogInformation("Client '{ClientId}' authenticated as '{UserName}'. Accepting.", eventArgs.ClientId, user.UserName);
         }
 
         #endregion
@@ -277,6 +284,20 @@ namespace MQTTServer.Services
         public bool IsSystem { get; set; }
         public string[] PublishTopics { get; set; }
         public string[] SubscribeTopics { get; set; }
+
+        public bool CanPublish(string topic)
+        {
+            return IsSystem
+                || PublishTopics.Contains(topic)
+                || PublishTopics.Any(x => TopicChecker.Regex(x, topic));
+        }
+
+        public bool CanSubscribe(string topic)
+        {
+            return IsSystem
+                || SubscribeTopics.Contains(topic)
+                || SubscribeTopics.Any(x => TopicChecker.Regex(x, topic));
+        }
 
         public static SessionUser FromSession(IDictionary sessionItems)
         {
@@ -292,11 +313,13 @@ namespace MQTTServer.Services
                 tenantId = _tenantId;
             }
 
+            var isSystem = sessionItems["is_system"] is bool flag && flag;
+
             return new SessionUser()
             {
                 UserId = userId,
                 TenantId = tenantId,
-                IsSystem = sessionItems.Count == 0,
+                IsSystem = isSystem,
                 Username = sessionItems["username"]?.ToString(),
                 SubscribeTopics = sessionItems["subscribe_topics"] as string[] ?? new string[0],
                 PublishTopics = sessionItems["publish_topics"] as string[] ?? new string[0]
@@ -333,7 +356,7 @@ namespace MQTTServer.Services
         public async Task OnClientDisconnectedAsync(ClientDisconnectedEventArgs eventArgs)
         {
             await _handleAsync(async handler =>
-                await handler.OnClientDisonnectedAsync(eventArgs)
+                await handler.OnClientDisconnectedAsync(eventArgs)
             , _getUserId(eventArgs.SessionItems), _getTenantId(eventArgs.SessionItems));
         }
 
@@ -433,7 +456,7 @@ namespace MQTTServer.Services
                     userProvider.UserId = userId;
                 }
 
-                if (userId.HasValue)
+                if (tenantId.HasValue)
                 {
                     var tenantProvider = scope.ServiceProvider.GetRequiredService<TenantProvider>();
                     tenantProvider.TenantId = tenantId;

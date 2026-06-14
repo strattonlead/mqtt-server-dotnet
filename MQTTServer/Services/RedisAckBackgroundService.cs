@@ -1,5 +1,6 @@
 ﻿using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
 using MQTTnet;
 using MQTTnet.Server;
 using MQTTServer.Client;
@@ -17,6 +18,7 @@ namespace MQTTServer.Services
         private MqttServer _mqttServer { get; set; }
         private readonly bool _useRedisAck;
         private readonly IPubSubService _pubSub;
+        private readonly ILogger<RedisAckBackgroundService> _logger;
 
         #endregion
 
@@ -25,17 +27,19 @@ namespace MQTTServer.Services
         public RedisAckBackgroundService(IServiceProvider serviceProvider)
         {
             _mqttServer = serviceProvider.GetRequiredService<MqttServer>();
+            _logger = serviceProvider.GetRequiredService<ILogger<RedisAckBackgroundService>>();
             if (bool.TryParse(Environment.GetEnvironmentVariable("USE_REDIS_ACK"), out var useRedisAck) && useRedisAck)
             {
-                _useRedisAck = true;
-                _pubSub = serviceProvider.GetRequiredService<IPubSubService>();
-                _initAck();
+                _pubSub = serviceProvider.GetService<IPubSubService>();
+                _useRedisAck = _pubSub != null;
+                if (_pubSub == null)
+                {
+                    _logger.LogWarning("USE_REDIS_ACK is enabled but Redis is not configured (USE_REDIS). The ack relay is disabled.");
+                }
             }
         }
 
         #endregion
-
-        #region 
 
         protected override async Task ExecuteAsync(CancellationToken stoppingToken)
         {
@@ -63,51 +67,8 @@ namespace MQTTServer.Services
             }
             catch (Exception e)
             {
-                Console.WriteLine(e);
+                _logger.LogError(e, "Failed to subscribe to the Redis ack channel.");
             }
-        }
-
-        #endregion
-
-        private void _initAck()
-        {
-            //var connection = ConnectionMultiplexer.Connect(Environment.GetEnvironmentVariable("REDIS_CONNECTION_STRING"));
-            //var subscriber = connection.GetSubscriber();
-            //var channel = RedisChannel.Literal("mqtt/ack");
-            //subscriber.SubscribeAsync(channel, async (channel, value) =>
-            //{
-            //    var ackMessage = JsonConvert.DeserializeObject<AckMessage>(value.ToString());
-
-            //    var mqttServer = _serviceProvider.GetRequiredService<MqttServer>();
-            //    var message = new MqttApplicationMessageBuilder()
-            //       .WithTopic(ackMessage.AckTopic)
-            //       .WithPayload(ackMessage.AckId)
-            //       .Build();
-
-            //    await mqttServer.InjectApplicationMessage(
-            //        new InjectedMqttApplicationMessage(message)
-            //        {
-            //            SenderClientId = ackMessage.ClientId
-            //        });
-
-            //}).Wait();
-
-            //_pubSub.SubscribeAsync<AckMessage>("mqtt/ack", async ackMessage =>
-            //{
-            //    var mqttServer = _serviceProvider.GetRequiredService<MqttServer>();
-
-            //    var message = new MqttApplicationMessageBuilder()
-            //        .WithTopic(ackMessage.AckTopic)
-            //        .WithPayload(ackMessage.AckId)
-            //        .Build();
-
-            //    await mqttServer.InjectApplicationMessage(
-            //        new InjectedMqttApplicationMessage(message)
-            //        {
-            //            SenderClientId = ackMessage.ClientId
-            //        });
-
-            //}, default).Wait(TimeSpan.FromSeconds(10));
         }
     }
 }

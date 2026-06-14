@@ -1,10 +1,14 @@
 ﻿@page "/"
+@attribute [Authorize]
 @using MQTTnet
 @using MQTTnet.Server
+@using Microsoft.Extensions.DependencyInjection
 @using PubSubServer.Client
 @using PubSubServer.Redis
 
 <PageTitle>Index</PageTitle>
+
+<div style="text-align:right"><a href="/logout">Logout</a></div>
 
 <TableTemplate @ref="_table" Items="@_clients" Context="client">
     <TableHeader>
@@ -39,10 +43,14 @@
     private MqttServer _server { get; set; }
 
     [Inject]
-    private IPubSubService _pubSub { get; set; }
+    private IServiceProvider _services { get; set; }
+
+    private IPubSubService _pubSub;
 
     protected override async Task OnInitializedAsync()
     {
+        _pubSub = _services.GetService<IPubSubService>();
+
         await _updateClientListAsync();
         _server.ClientConnectedAsync += async e => { 
             await _updateClientListAsync(); 
@@ -59,10 +67,13 @@
             await _updateClientListAsync();
         };
 
-        await _pubSub.SubscribeAsync("mqtt/publish", async s => { 
-            _lastMessage = s;
-            await InvokeAsync(() => { StateHasChanged(); });
-        });
+        if (_pubSub != null)
+        {
+            await _pubSub.SubscribeAsync("mqtt/publish", async s => {
+                _lastMessage = s;
+                await InvokeAsync(() => { StateHasChanged(); });
+            });
+        }
     }
 
     private async Task _updateClientListAsync() 
